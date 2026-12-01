@@ -19,30 +19,47 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import torchvision
-import torchvision.transforms as T
-from PIL import Image
 
 from lab.common import DATA
 
 IMAGE_SIZE = 64          # the camera crop size used at the sorting station
 BATCH_SIZE = 128
 INFER_BATCH = 128
-NUM_WORKERS = 4
+NUM_WORKERS = 0
 MEAN, STD = (0.491, 0.482, 0.447), (0.247, 0.243, 0.262)
+_NORM_CACHE: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _norm_stats(device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (device, dtype)
+    if key not in _NORM_CACHE:
+        mean = torch.tensor(MEAN, device=device, dtype=dtype).view(1, 3, 1, 1)
+        std = torch.tensor(STD, device=device, dtype=dtype).view(1, 3, 1, 1)
+        _NORM_CACHE[key] = (mean, std)
+    return _NORM_CACHE[key]
+
+
+def _preprocess_gpu(x: torch.Tensor, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    if x.dtype == torch.uint8:
+        x = x.to(dtype=torch.float32).div_(255.0)
+        x = F.interpolate(x, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear",
+                          align_corners=False, antialias=True)
+        mean, std = _norm_stats(x.device, x.dtype)
+        x = (x - mean).div_(std)
+    return x.to(dtype=out_dtype) if x.dtype != out_dtype else x
 
 
 class ParcelImages(torch.utils.data.Dataset):
     def __init__(self, split: str):
         d = np.load(DATA / "cifar10k.npz")
-        self.x, self.y = d[f"x_{split}"], d[f"y_{split}"]
-        self.tf = T.Compose([T.ToTensor(), T.Normalize(MEAN, STD)])
+        self.x = torch.from_numpy(d[f"x_{split}"]).permute(0, 3, 1, 2).contiguous()
+        self.y = torch.from_numpy(d[f"y_{split}"]).long()
 
     def __len__(self):
         return len(self.y)
 
     def __getitem__(self, i):
-        img = Image.fromarray(self.x[i]).resize((IMAGE_SIZE, IMAGE_SIZE), Image.BILINEAR)
-        return self.tf(img), int(self.y[i])
+        return self.x[i], self.y[i]
 
 
 def build_model() -> torch.nn.Module:
@@ -54,34 +71,45 @@ def make_optimizer(model):
 
 
 def train_loader():
+    pin = torch.cuda.is_available()
     return torch.utils.data.DataLoader(ParcelImages("train"), batch_size=BATCH_SIZE,
-                                       shuffle=True, num_workers=NUM_WORKERS)
+                                       shuffle=True, num_workers=NUM_WORKERS, pin_memory=pin)
 
 
 def infer_loader():
+    pin = torch.cuda.is_available()
     return torch.utils.data.DataLoader(ParcelImages("test"), batch_size=INFER_BATCH,
-                                       shuffle=False, num_workers=NUM_WORKERS)
+                                       shuffle=False, num_workers=NUM_WORKERS, pin_memory=pin)
 
 
 def train_one_epoch(model, opt, loader, device) -> list[float]:
     model.train()
-    losses = []
-    for step, (x, y) in enumerate(loader):
-        x, y = x.to(device), y.to(device)
-        loss = F.cross_entropy(model(x), y)
-        opt.zero_grad()
-        loss.backward()
-        opt.step()
-        losses.append(loss.item())
-        if step % 100 == 0:
-            print(f"  step {step:4d}  loss {np.mean(losses[-100:]):.3f}")
-    return losses
+    use_amp = device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    loss_tensors = []
+    for x, y in loader:
+        x = x.to(device, non_blocking=True)
+        y = y.to(device, non_blocking=True)
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+            x = _preprocess_gpu(x, out_dtype=torch.float16 if use_amp else torch.float32)
+            loss = F.cross_entropy(model(x), y)
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
+        loss_tensors.append(loss.detach())
+    return torch.stack(loss_tensors).float().cpu().tolist()
 
 
 def prepare_for_inference(model, device):
-    return model.to(device).eval()
+    model = model.to(device).eval()
+    if device.type == "cuda":
+        model = model.half()
+    return model
 
 
 @torch.no_grad()
 def infer_step(model, x):
+    out_dtype = torch.float16 if x.is_cuda else torch.float32
+    x = _preprocess_gpu(x, out_dtype=out_dtype)
     return model(x)
