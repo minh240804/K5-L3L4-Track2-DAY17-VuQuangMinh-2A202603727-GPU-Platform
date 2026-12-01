@@ -1,0 +1,11 @@
+{
+  "source": "bench_gpu_preproc.json",
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "valid": true,
+  "X_gpu_img_s": 15645.485807981242,
+  "batch": 128,
+  "p50_ms": 5.94869999997627,
+  "p95_ms": 12.34310000018013,
+  "T_cold_s": 0.14706780000005892,
+  "time": 1796139846.720551
+}

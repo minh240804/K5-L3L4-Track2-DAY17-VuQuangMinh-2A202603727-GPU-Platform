@@ -45,3 +45,23 @@
   - Infer: `3820 img/s` (`p95 = 6.36 ms`) → **`3760 img/s` (`p95 = 6.90 ms`, `cold = 0.17 s`, 2.07× so với baseline, `agreement = 0.999`)**
 - **Vì sao:** Khi chỉ bật `amp_fp16` mà vẫn giữ tiền xử lý PIL trên CPU và `loss.item()` mỗi step, phần tính toán trên GPU đã rất nhanh khiến **CPU tiền xử lý (PIL resize từng ảnh) + đồng bộ + overhead `GradScaler`** trở thành nút thắt chi phối hoàn toàn, nên throughput chưa tăng thêm cho tới khi giải phóng nút thắt CPU/PCIe ở bước 4.
 
+---
+
+## 4. Tag `gpu_preproc` — Tối ưu #3: Tiền xử lý trên GPU + truyền `uint8` + giảm sync `.item()`
+
+- **Nút thắt mình thấy:** `ParcelImages.__getitem__` dùng PIL resize từng ảnh 32×32 → 64×64 trên CPU rồi chuyển sang `float32` mới gửi qua PCIe; đồng thời `train_one_epoch` gọi `loss.item()` mỗi step.
+- **Mình đổi gì:** Trả về tensor `uint8` `(3, 32, 32)` trực tiếp từ `ParcelImages` (bỏ PIL resize ở CPU), bật `pin_memory=True` cho `DataLoader`, đẩy `non_blocking=True` lên GPU rồi thực hiện `F.interpolate(..., size=(64, 64), mode="bilinear", antialias=True)` + chuẩn hóa trên GPU; đồng thời giữ `loss.detach()` trên GPU và chỉ gọi `.cpu()` một lần ở cuối epoch.
+- **Số trước / sau (`results/s1/bench_gpu_preproc.json`):**
+  - Train: `2041 img/s` (`4.90 s`) → **`3678 img/s` (`2.72 s`, 5.36× so với baseline)**
+  - Infer: `3760 img/s` (`p95 = 6.90 ms`, `cold = 0.17 s`) → **`15645 img/s` (`p50 = 5.95 ms`, `p95 = 12.34 ms`, `cold = 0.15 s`, 8.63× so với baseline, `agreement = 0.998`)**
+- **Vì sao:** Truyền `uint8` 32×32 qua PCIe nhẹ hơn `float32` 64×64 tới **16 lần**, giải phóng CPU khỏi việc resize từng ảnh PIL và bỏ các điểm nghẽn đồng bộ `.item()`, giúp AMP FP16 phát huy tối đa sức mạnh Tensor Cores trên RTX 4060.
+
+---
+
+## 5. Tổng kết & Export (`results/s1.json`)
+
+- Lượt chọn export (`python run.py s1 export --tag gpu_preproc`):
+  - `X_gpu_img_s`: `15645.49 img/s`
+  - `batch`: `128`
+  - `p50_ms`: `5.95 ms`, `p95_ms`: `12.34 ms`
+  - `T_cold_s`: `0.15 s`
