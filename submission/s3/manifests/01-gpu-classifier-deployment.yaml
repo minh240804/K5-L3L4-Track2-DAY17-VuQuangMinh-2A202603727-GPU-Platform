@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parcel-classifier-gpu
+  labels:
+    app: parcel-classifier-gpu
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: parcel-classifier-gpu
+  template:
+    metadata:
+      labels:
+        app: parcel-classifier-gpu
+    spec:
+      containers:
+        - name: classifier
+          image: logix-vn/parcel-classifier:fp16-v1
+          ports:
+            - containerPort: 8000
+          env:
+            - name: INFER_BATCH
+              value: "32"
+            - name: PRECISION
+              value: "fp16"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+              nvidia.com/gpu: 1
+            limits:
+              cpu: "4"
+              memory: "8Gi"
+              nvidia.com/gpu: 1
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: parcel-classifier-gpu
+spec:
+  selector:
+    app: parcel-classifier-gpu
+  ports:
+    - port: 8000
+      targetPort: 8000

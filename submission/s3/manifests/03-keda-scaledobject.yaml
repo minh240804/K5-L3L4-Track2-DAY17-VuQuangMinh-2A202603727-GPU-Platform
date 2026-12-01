@@ -1,0 +1,17 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: parcel-classifier-gpu-scaler
+spec:
+  scaleTargetRef:
+    name: parcel-classifier-gpu
+  pollingInterval: 5
+  cooldownPeriod: 30
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  triggers:
+    - type: redis
+      metadata:
+        address: redis-queue.default.svc.cluster.local:6379
+        listName: parcel_infer_queue
+        listLength: "30"

@@ -1,0 +1,66 @@
+app:
+  name: "LogiX-VN Smart Parcel Classifier (100x Scale)"
+  one_line: "Real-time parcel image classification service for 100 sorting stations nationwide using ResNet-18 FP16."
+load:
+  peak_rps: 1500
+  peak_to_avg: 5.0
+  slo_p95_ms: 200
+  assumption_why: "Scaling from 1 pilot station (~15 req/s) to 100 sorting stations at peak evening shift gives 1,500 req/s; off-peak averages 300 req/s (5x peak-to-avg), and mechanical diverter gates require p95 <= 200 ms end-to-end."
+tiers:
+  - name: "api-gateway-preproc"
+    kind: "Deployment"
+    bound: "io"
+    load_share: 1.0
+    per_replica_rps: 400
+    target_util: 0.75
+    replicas_peak: 5
+    replicas_min: 2
+    latency_s: 0.020
+    in_flight: 30.0
+    cold_start_s: 3.0
+    scale_signal: "concurrency"
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: "parcel-classifier-gpu"
+    kind: "Deployment"
+    bound: "gpu"
+    load_share: 1.0
+    per_replica_rps: 600
+    target_util: 0.70
+    replicas_peak: 4
+    replicas_min: 1
+    latency_s: 0.025
+    in_flight: 37.5
+    cold_start_s: 15.0
+    scale_signal: "queue_depth"
+    gpu: {type: "nvidia-l4", per_replica: 1, sharing: "dedicated"}
+  - name: "audit-log-worker"
+    kind: "Deployment"
+    bound: "cpu"
+    load_share: 0.2
+    per_replica_rps: 150
+    target_util: 0.80
+    replicas_peak: 3
+    replicas_min: 1
+    latency_s: 0.050
+    in_flight: 15.0
+    cold_start_s: 2.0
+    scale_signal: "queue_depth"
+    gpu: {type: none, per_replica: 0, sharing: none}
+evidence:
+  from_s1: {X_gpu_img_s: 15645.49, T_cold_s: 0.1471}
+  from_s2: {queue_policy_p95_wait_s: 2.0, cpu_policy_p95_wait_s: 122.0}
+cost:
+  gpu_hour_usd: 0.70
+  gpu_hours_per_day_min: 24.0
+  gpu_hours_per_day_peak: 42.0
+  usd_per_1k_requests: 0.00065
+failure_modes:
+  - what: "Queue backlog spike during 3x sorting surge causes dynamic batching wait to exceed SLO 200 ms."
+    detect: "Prometheus alert on queue_depth > 75 (2x L_gpu) and gpu_tier_p95_wait_ms > 50 ms."
+    respond: "KEDA scales parcel-classifier-gpu up using queue_depth with cold-start headroom, caps dynamic batch wait at 5 ms, and routes overflow to fallback."
+  - what: "Newly spawned GPU pod receives traffic before ResNet-18 FP16 weights and CUDA warmup complete, or hits OOM."
+    detect: "readinessProbe /readyz fails or cuda_oom_errors_total > 0."
+    respond: "Keep pod out of Service endpoints until warmup forward pass succeeds; enforce hard cap INFER_BATCH <= 128."
+  - what: "Corrupted or 0-byte camera frames from a sorting station stall batch preprocessing."
+    detect: "gateway_decode_error_rate > 1% per station_id."
+    respond: "Reject malformed frames at api-gateway-preproc before queuing to GPU and return MANUAL_SORT code to the physical diverter."
