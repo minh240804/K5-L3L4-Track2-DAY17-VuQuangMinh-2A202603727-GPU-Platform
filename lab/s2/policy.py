@@ -50,15 +50,33 @@ def policy_cpu(obs: Obs, mem: dict) -> int:
 
 
 def policy_queue(obs: Obs, mem: dict) -> int:
-    """TODO (section 2, stage 6): scale on the work that is waiting, not on CPU.
+    """Scale on waiting queue depth and worker capacity, accounting for starting workers and cold start."""
+    cur = obs.ready + obs.starting
+    cap = max(1.0, obs.capacity)
+    # Target draining waiting queue within ~2s SLO plus active load buffer
+    slo_window = 2.0
+    needed_active = math.ceil((obs.waiting + obs.running) / (cap * slo_window)) if obs.waiting > 0 else math.ceil(obs.running / cap)
+    needed = max(MIN_WORKERS, min(MAX_WORKERS, needed_active))
 
-    Things a good answer thinks about (no formula given on purpose):
-      * how much work one worker clears per decision interval
-      * workers that are still starting will help soon, but not now
-      * a burst that lasts less than one cold start
-      * scaling down too eagerly, then paying the cold start again
-    """
-    raise NotImplementedError("TODO: section 2, stage 6")
+    # Avoid spawning extra workers for tiny spikes that current ready+starting workers can clear quickly
+    clear_time = obs.waiting / (max(1, obs.ready) * cap)
+    if needed > cur and clear_time <= min(slo_window, max(1.0, obs.cold_s * 0.2)):
+        needed = cur
+
+    # Track recent demand peak to avoid premature scale-down (paying cold_s again)
+    cooldown = max(15.0, min(35.0, obs.cold_s))
+    hist = mem.setdefault("hist", [])
+    hist.append((obs.t, needed))
+    mem["hist"] = hist = [(t, w) for t, w in hist if obs.t - t <= cooldown]
+
+    if needed >= cur:
+        return needed
+
+    # Only scale down gradually to the recent peak within the cooldown window
+    recent_peak = max(w for _, w in hist)
+    if obs.waiting > 0:
+        return max(cur, recent_peak)
+    return max(needed, recent_peak)
 
 
 POLICIES = {"cpu": policy_cpu, "queue": policy_queue}
